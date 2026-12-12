@@ -1,3 +1,7 @@
+> **这是个人修改版，不是官方版本。** 基于 [zhongyang219/MusicPlayer2](https://github.com/zhongyang219/MusicPlayer2) 2.78，
+> 加了游戏内歌词桥、独立歌词板、睡眠定时和输出设备变化自动暂停（见 [MODIFICATIONS.md](MODIFICATIONS.md)）。
+> 原版请去上游下载；本版的问题不要报到上游。
+
 **简体中文 | [English](https://github.com/zhongyang219/MusicPlayer2/blob/master/README_en-us.md)**
 
 # MusicPlayer2 简介
