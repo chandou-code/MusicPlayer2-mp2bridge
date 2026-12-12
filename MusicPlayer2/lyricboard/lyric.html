@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>歌词</title>
+<link rel="stylesheet" href="quasar.css">
+<style>
+/* 亮色主题（固定）：白底黑字，和原站 q-page style="background: white" 一致 */
+html, body{
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: #fff;
+    color: #000;
+}
+/* 基准字号放在 html 上，页面里的 rem 全部跟着走；Ctrl+滚轮改的就是这个变量 */
+html{
+    font-size: var(--lyric-font-size, 14px);
+}
+body{
+    /* 字体栈、字号、数字等宽都照抄原站的 body 规则（app.css 里的 body{}），
+       之前漏了字体文件、字号也按 Quasar 默认的 16px 猜的，所以看着不一样。
+       Windows 上拉丁字母走 Segoe UI、中文落到 Microsoft YaHei，和网页一致 */
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+                 "Microsoft YaHei", "Helvetica Neue", Helvetica, Arial, sans-serif,
+                 "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol";
+    font-size: 1rem;
+    font-variant: tabular-nums;
+    color: rgba(0, 0, 0, .65);
+    -webkit-font-smoothing: antialiased;
+}
+/* 滚动区域 */
+#scroller{
+    position: absolute;
+    inset: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    background: #fff;
+}
+/* 对应原版 q-card__section--vert 的 16px 内边距 */
+#scroller > .q-list{ padding: calc(16px * var(--lyric-scale, 1)); }
+
+/* 列表项：字号放大/缩小时行高和内边距一起按比例变，
+   否则 Quasar 固定的 min-height:48px 会让小字号的行之间留出很大空白 */
+#scroller .q-item{
+    min-height: calc(48px * var(--lyric-scale, 1));
+    padding: calc(8px * var(--lyric-scale, 1)) calc(16px * var(--lyric-scale, 1));
+}
+
+/* 细滚动条 */
+#scroller::-webkit-scrollbar{ width: 12px; }
+#scroller::-webkit-scrollbar-track{ background: #fff; }
+#scroller::-webkit-scrollbar-thumb{
+    background: rgba(0,0,0,.20);
+    border: 3px solid #fff;
+    border-radius: 6px;
+    background-clip: padding-box;
+}
+#scroller::-webkit-scrollbar-thumb:hover{
+    background: rgba(0,0,0,.34);
+    border: 3px solid #fff;
+    background-clip: padding-box;
+}
+
+/* 翻译行（原版没有，作为附加信息，只做小字灰色） */
+.q-item__label .tr{
+    display: block;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+    color: rgba(0,0,0,.5);
+}
+
+/* 回到当前播放 */
+#locate{
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    display: none;
+    align-items: center;
+    height: 36px;
+    padding: 0 16px;
+    border-radius: 18px;
+    background: #9c27b0;
+    color: #fff;
+    font-size: 13px;
+    box-shadow: 0 3px 10px rgba(0,0,0,.24);
+    cursor: pointer;
+    opacity: 0;
+    transform: translateY(6px);
+    transition: opacity .2s, transform .2s;
+}
+#locate.show{ display: flex; opacity: 1; transform: translateY(0); }
+#locate:hover{ filter: brightness(1.08); }
+
+/* 空状态 */
+#empty{
+    position: absolute;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    color: rgba(0,0,0,.38);
+    font-size: 14px;
+}
+</style>
+</head>
+<body class="desktop body--light">
+<div id="scroller"><div class="q-list" id="list"></div></div>
+<div id="empty">没有歌词</div>
+<div id="locate">回到当前播放</div>
+<script>
+(function () {
+    'use strict';
+
+    //当前播放行的样式，和原站组件里的 class 完全一致
+    var CUR_CLASSES = ['text-bold', 'text-purple', 'bg-purple-1'];
+
+    var scroller = document.getElementById('scroller');
+    var list = document.getElementById('list');
+    var locateBtn = document.getElementById('locate');
+    var emptyBox = document.getElementById('empty');
+
+    var lines = [];          //[{t:'[0:07.02]', s:'文本', tr:'翻译', ms:7020}]
+    var nodes = [];          //每一行的 DOM
+    var current = -1;        //当前播放行
+    var follow = true;       //是否跟随当前播放行
+    var anim = null;         //平滑滚动动画句柄
+
+    //字号缩放（Ctrl+滚轮）：1 表示和原站一致的 14px
+    var FONT_SCALE_MIN = 0.7;
+    var FONT_SCALE_MAX = 2.6;
+    var FONT_SCALE_STEP = 0.1;
+    var BASE_FONT_SIZE = 14;
+    var fontScale = 1;
+    var lastZoomTick = 0;
+
+    function applyFontScale(scale, notify) {
+        scale = Math.round(scale * 100) / 100;
+        scale = Math.max(FONT_SCALE_MIN, Math.min(FONT_SCALE_MAX, scale));
+        if (scale === fontScale) return;
+        fontScale = scale;
+        var root = document.documentElement;
+        root.style.setProperty('--lyric-font-size', (BASE_FONT_SIZE * scale).toFixed(2) + 'px');
+        root.style.setProperty('--lyric-scale', String(scale));
+        //字号变了行高也跟着变，当前行会从原来位置跑掉，重新对齐一次
+        if (follow && current >= 0) scrollToLine(current, false);
+        if (notify && window.chrome && window.chrome.webview)
+            window.chrome.webview.postMessage({ type: 'font_scale', scale: scale });
+    }
+
+    //把当前行滚动到视口 1/4 处（原版的定位方式）
+    function scrollToLine(index, animate) {
+        var el = nodes[index];
+        if (!el) return;
+        var target = el.offsetTop - scroller.clientHeight / 4 + el.offsetHeight / 2;
+        target = Math.max(0, Math.min(target, scroller.scrollHeight - scroller.clientHeight));
+        if (!animate) {
+            cancelAnimationFrame(anim);
+            scroller.scrollTop = target;
+            return;
+        }
+        cancelAnimationFrame(anim);
+        var start = scroller.scrollTop;
+        var delta = target - start;
+        if (Math.abs(delta) < 2) return;
+        var t0 = performance.now();
+        var dur = 380;
+        function step(now) {
+            var p = Math.min(1, (now - t0) / dur);
+            var e = 1 - Math.pow(1 - p, 3);         //ease-out
+            scroller.scrollTop = start + delta * e;
+            if (p < 1) anim = requestAnimationFrame(step);
+        }
+        anim = requestAnimationFrame(step);
+    }
+
+    function setFollow(on) {
+        follow = on;
+        locateBtn.classList.toggle('show', !on);
+    }
+
+    //按原站的 DOM 结构生成一行
+    function createRow(item, index) {
+        var row = document.createElement('div');
+        row.className = 'q-item q-item-type row no-wrap q-item--clickable q-link cursor-pointer q-focusable q-hoverable';
+        row.setAttribute('role', 'listitem');
+        row.setAttribute('tabindex', '0');
+        row.dataset.i = index;
+
+        var helper = document.createElement('div');
+        helper.className = 'q-focus-helper';
+        helper.setAttribute('tabindex', '-1');
+        row.appendChild(helper);
+
+        var section = document.createElement('div');
+        section.className = 'q-item__section column q-item__section--main justify-center';
+
+        var label = document.createElement('div');
+        label.className = 'q-item__label';
+
+        var time = document.createElement('div');
+        time.className = 'q-item__label q-item__label--caption text-caption';
+        time.textContent = item.t;
+        label.appendChild(time);
+
+        label.appendChild(document.createTextNode(item.s));
+
+        if (item.tr) {
+            var tr = document.createElement('span');
+            tr.className = 'tr';
+            tr.textContent = item.tr;
+            label.appendChild(tr);
+        }
+
+        section.appendChild(label);
+        row.appendChild(section);
+        return row;
+    }
+
+    function build(data) {
+        list.innerHTML = '';
+        nodes = [];
+        lines = data.lines || [];
+        emptyBox.style.display = lines.length ? 'none' : 'flex';
+
+        var frag = document.createDocumentFragment();
+        for (var i = 0; i < lines.length; i++) {
+            var row = createRow(lines[i], i);
+            frag.appendChild(row);
+            nodes.push(row);
+        }
+        list.appendChild(frag);
+
+        current = -1;
+        setFollow(true);
+        setCurrent(typeof data.cur === 'number' ? data.cur : -1, true);
+    }
+
+    function setCurrent(index, jump) {
+        if (index === current && !jump) return;
+        if (nodes[current]) {
+            for (var k = 0; k < CUR_CLASSES.length; k++)
+                nodes[current].classList.remove(CUR_CLASSES[k]);
+        }
+        current = index;
+        if (nodes[current]) {
+            for (var j = 0; j < CUR_CLASSES.length; j++)
+                nodes[current].classList.add(CUR_CLASSES[j]);
+            if (follow) scrollToLine(current, !jump);
+        }
+    }
+
+    //点击某句跳转
+    list.addEventListener('click', function (e) {
+        var row = e.target.closest ? e.target.closest('.q-item') : null;
+        if (!row) return;
+        var i = parseInt(row.dataset.i, 10);
+        if (isNaN(i) || !lines[i]) return;
+        setFollow(true);
+        setCurrent(i, false);
+        scrollToLine(i, true);
+        if (window.chrome && window.chrome.webview) {
+            window.chrome.webview.postMessage({ type: 'seek', index: i, ms: lines[i].ms });
+        }
+    });
+
+    //用户自己滚动后就不再跟随（Ctrl+滚轮是调字号，不算滚动）
+    scroller.addEventListener('wheel', function (e) {
+        if (e.ctrlKey) return;
+        setFollow(false);
+    }, { passive: true });
+    scroller.addEventListener('touchmove', function () { setFollow(false); }, { passive: true });
+    scroller.addEventListener('mousedown', function (e) {
+        if (e.offsetX >= scroller.clientWidth) setFollow(false);     //拖动滚动条也算
+    });
+
+    locateBtn.addEventListener('click', function () {
+        setFollow(true);
+        if (current >= 0) scrollToLine(current, true);
+    });
+
+    scroller.addEventListener('dblclick', function () {
+        setFollow(true);
+        if (current >= 0) scrollToLine(current, true);
+    });
+
+    //Ctrl+滚轮调字号（和浏览器的 Ctrl+滚轮一样的手感，但只改歌词文字大小）
+    window.addEventListener('wheel', function (e) {
+        if (!e.ctrlKey) return;
+        e.preventDefault();
+        var now = (window.performance && performance.now) ? performance.now() : Date.now();
+        //触摸板会连续发很多小 delta，节流一下，免得一滑就到底
+        if (now - lastZoomTick < 40) return;
+        lastZoomTick = now;
+        applyFontScale(fontScale + (e.deltaY > 0 ? -FONT_SCALE_STEP : FONT_SCALE_STEP), true);
+    }, { passive: false });
+
+    //Esc 关闭窗口；Ctrl+0 恢复默认字号
+    document.addEventListener('keydown', function (e) {
+        if (e.ctrlKey && (e.key === '0' || e.code === 'Digit0')) {
+            e.preventDefault();
+            applyFontScale(1, true);
+            return;
+        }
+        if (e.key === 'Escape' && window.chrome && window.chrome.webview) {
+            window.chrome.webview.postMessage({ type: 'close' });
+        }
+    });
+
+    //窗口大小变化后重新对齐当前行
+    window.addEventListener('resize', function () {
+        if (follow && current >= 0) scrollToLine(current, false);
+    });
+
+    //暴露给 C++ 调用
+    window.mp2 = {
+        setData: function (data) {
+            build(data);
+        },
+        setCurrent: function (index) {
+            setCurrent(index, false);
+        },
+        //宿主用它把记住的字号推过来（1 = 默认 14px）
+        setFontScale: function (scale) {
+            applyFontScale(scale, false);
+        },
+        //保留接口：歌词板固定使用亮色主题
+        setTheme: function () {}
+    };
+
+    //告诉宿主页面已经准备好了
+    if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.postMessage({ type: 'ready' });
+    }
+})();
+</script>
+</body>
+</html>
